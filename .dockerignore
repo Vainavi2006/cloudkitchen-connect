@@ -1,0 +1,11 @@
+node_modules
+.git
+.env
+.env.*
+!.env.example
+frontend/dist
+reference
+docs/preview-*.png
+docs/IMPLEMENTATION_REPORT.md
+*.log
+private-uploads

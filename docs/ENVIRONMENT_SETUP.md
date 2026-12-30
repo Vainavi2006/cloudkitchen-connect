@@ -1,0 +1,3 @@
+# Configuration
+Use Node 22, npm, Docker Desktop Linux engine and PostgreSQL 16. Local database container bound 127.0.0.1:5543; API 127.0.0.1:4100; Vite 127.0.0.1:5178. Keep .env private. For this Windows installation npm TLS validation required Node system trust: $env:NODE_OPTIONS='--use-system-ca'. Do not disable strict TLS or install unknown certificates. APP_ORIGIN must equal browser origin (http://localhost:5178). Production: set NODE_ENV=production, a valid HTTPS origin, private managed DB credentials, secure secrets in hosting provider, email sender and test payment keys. No real keys are supplied.
+

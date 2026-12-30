@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+frontend/dist/
+*.log
+private-uploads/
+reference/
+
+
+docs/preview-*.png
+docs/IMPLEMENTATION_REPORT.md

@@ -1,0 +1,5 @@
+# Database
+Prisma schema: backend/prisma/schema.prisma. PostgreSQL tables include User, Session, AuthToken, Address, Kitchen, VerificationDocument, MenuItem, CartItem, Order, OrderItem, Payment, PaymentEvent, Availability, EventEnquiry, Quote, Booking, Favourite, Review, Complaint, Notification, AuditLog. Foreign keys, composite unique keys and indexed owner/customer/status relations isolate resources. Money is integer paise. Checkout and catering acceptance use serializable transactions, avoid trusting browser totals. Commission is a development assumption (10%), must be approved before real trade. Verification PDF held privately in DB for review, not public. No automated settlements. Database-level CHECK constraints to be added and verified through a migration before launch.
+
+## Applied migrations
+Two migrations verified in the main database. Added financial, quantity, capacity and rating SQL CHECK constraints and Photo table with foreign keys and owner scope via Kitchen. Private photo bytes stored in PostgreSQL for local testing. Main DB empty of demo records.
