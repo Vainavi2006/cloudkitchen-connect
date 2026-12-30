@@ -19,3 +19,7 @@ At online review, Google authentication is the only permitted account creation/s
 
 ## Hosted preview verification (December 30)
 Dedicated Google project and web OAuth client configured without billing, allowed owner tester, credentials stored in Render environment variables only. Hosted health and minimal-scope PKCE authorization redirect verified. Owner must complete Google sign-in/logout; broader public Google audience remains disabled pending branding. The local security revision adds an explicit link=1 intent for account linking; no change has been deployed.
+
+
+## Superseding decision (Dec 30)
+The owner requested removal of public sign-in. The hosted preview denies Google OAuth start/callback and all account creation/login/recovery APIs, reports Google disabled, and returns null for auth/me. It is anonymous and read-only. Local password-role authentication and server authorization remain. The earlier Google project is not used by the public preview. No identity records or credentials were deleted.

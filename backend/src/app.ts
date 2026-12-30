@@ -46,7 +46,7 @@ app.disable('x-powered-by');
 app.set('trust proxy',false);
 app.use('/api',(_r,res,next)=>{res.set('Cache-Control','no-store');next()});
 app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],imgSrc:["'self'","data:"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],connectSrc:["'self'"]}},strictTransportSecurity:prod?undefined:false}));
-app.use('/api',(r,res,next)=>{if(!publicReview)return next();if(r.method==='POST'&&r.path==='/auth/logout')return next();if(r.method==='GET'&&(r.path==='/health'||r.path==='/auth/me'||r.path==='/auth/google/start'||r.path==='/auth/google/callback'||r.path==='/kitchens'||/^\/kitchens\/[^/]+$/.test(r.path)||/^\/images\/[^/]+$/.test(r.path)))return next();return res.status(403).json({error:'Public portfolio preview: business mutations, uploads, orders and payments are disabled.'});});
+app.use('/api',(r,res,next)=>{if(!publicReview)return next();if(r.method==='POST'&&r.path==='/auth/logout')return next();if(r.method==='GET'&&(r.path==='/health'||r.path==='/auth/me'||r.path==='/kitchens'||/^\/kitchens\/[^/]+$/.test(r.path)||/^\/images\/[^/]+$/.test(r.path)))return next();return res.status(403).json({error:'Public portfolio preview: sign-in, private accounts, business mutations, uploads, orders and payments are disabled.'});});
 app.use('/api',rateLimit({windowMs:60000,limit:180,standardHeaders:'draft-7',legacyHeaders:false,message:{error:'Too many requests; try again later.'}}));
 app.use((r,res,next)=>{if(r.path.startsWith('/api')&&!['GET','HEAD','OPTIONS'].includes(r.method)&&r.path!='/api/payments/webhook'&&r.get('origin')!==origin)return res.status(403).json({error:'Untrusted request origin'});next()});
 app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128kb'}),async(r,res)=>{
@@ -63,8 +63,8 @@ app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128
 const smallJson=express.json({limit:'64kb',strict:true}),uploadJson=express.json({limit:'7mb',strict:true});
 app.use('/api',(r,res,next)=>{const upload=!prod&&r.method==='POST'&&/^\/owner\/kitchens\/[^/]+\/(verification|photo)$/.test(r.path);return (upload?uploadJson:smallJson)(r,res,next)});
 app.use(cookieParser());
-app.use('/api',async(r,res,next)=>{const raw=r.cookies[cookieName];if(opaque(raw)){const s=await db.session.findUnique({where:{id:sha(raw)},include:{user:{select:safeUser}}});if(s&&s.expiresAt>new Date()&&s.user.active)(r as AuthRequest).user=s.user;}next();});
-app.get('/api/health',async(_r,res)=>{await db.$queryRaw`SELECT 1`;res.json({status:'ready',database:'connected',publicReview,googleConfigured:!!googleConfig(),emailConfigured:!!(process.env.RESEND_API_KEY&&process.env.EMAIL_FROM),sandboxPaymentConfigured:!!process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_')});});
+app.use('/api',async(r,res,next)=>{if(publicReview)return next();const raw=r.cookies[cookieName];if(opaque(raw)){const s=await db.session.findUnique({where:{id:sha(raw)},include:{user:{select:safeUser}}});if(s&&s.expiresAt>new Date()&&s.user.active)(r as AuthRequest).user=s.user;}next();});
+app.get('/api/health',async(_r,res)=>{await db.$queryRaw`SELECT 1`;res.json({status:'ready',database:'connected',publicReview,googleConfigured:!publicReview&&!!googleConfig(),emailConfigured:!publicReview&&!!(process.env.RESEND_API_KEY&&process.env.EMAIL_FROM),sandboxPaymentConfigured:!publicReview&&process.env.ENABLE_SANDBOX_PAYMENT==='true'&&!!process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_')});});
 const authLimit=rateLimit({windowMs:15*60000,limit:25,standardHeaders:'draft-7',legacyHeaders:false,message:{error:'Too many sign-in or recovery attempts.'}});
 const accountLimit=rateLimit({windowMs:15*60000,limit:8,standardHeaders:'draft-7',legacyHeaders:false,keyGenerator:r=>{const parsed=email.safeParse(r.body?.email);return parsed.success?'account:'+sha(parsed.data):'invalid-account-input'},message:{error:'Too many sign-in or recovery attempts.'}});
 // The dummy hash ensures unknown/inactive accounts also execute password verification.
@@ -118,7 +118,7 @@ app.get('/api/auth/google/callback',oauthRate,async(r,res)=>{
     return res.redirect(303,publicReview?'/account':result.role==='KITCHEN_OWNER'?'/owner':'/account');
   }catch(err){console.error('Google authorization failed',err instanceof Error?err.name:'unknown');return bad();}
 });
-app.get('/api/auth/me',(r,res)=>res.json({user:(r as AuthRequest).user||null}));
+app.get('/api/auth/me',(r,res)=>res.json({user:publicReview?null:(r as AuthRequest).user||null}));
 app.post('/api/auth/logout',async(r,res)=>{if(opaque(r.cookies[cookieName]))await db.session.deleteMany({where:{id:sha(r.cookies[cookieName])}});res.clearCookie(cookieName,{path:'/'}).json({ok:true})});
 app.post('/api/auth/resend',authLimit,async(r,res)=>{const u=user(r);res.json({sent:!u.verifiedAt&&await issueEmail(u,'verify')})});
 app.post('/api/auth/recover',authLimit,accountLimit,async(r,res)=>{const e=z.object({email}).strict().parse(r.body).email;const u=await db.user.findUnique({where:{email:e}});if(u?.active)await issueEmail(u,'reset').catch(()=>false);res.json({message:'If configured and the account exists, a recovery email will be sent.'})});

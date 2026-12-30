@@ -14,8 +14,11 @@ it('fails closed for commerce even if a production flag is present',async()=>{
   for(const [method,path] of [['post','/api/orders'],['post','/api/auth/register'],['post','/api/payments/webhook'],['post','/api/owner/kitchens/fake/verification'],['get','/api/admin/overview'],['get','/api/addresses'],['put','/api/cart']] as const){
     const r=await q[method](path).set('Origin','http://localhost:5178');expect(r.status).toBe(403);
   }
-  const response=await q.get('/api/auth/google/start');expect(response.status).toBe(302);
-  const location=new URL(response.headers.location);expect(location.origin).toBe('https://accounts.google.com');expect(location.searchParams.get('scope')).toBe('openid email profile');
-  const cookies=(response.headers['set-cookie'] as unknown as string[]).join(';');expect(cookies).toContain('HttpOnly');expect(cookies).toContain('Secure');expect(cookies).toContain('SameSite=Lax');
-  expect(response.headers['strict-transport-security']).toBeTruthy();
+  const health=await q.get('/api/health');expect(health.body.googleConfigured).toBe(false);
+  for(const [method,path] of [['get','/api/auth/google/start'],['get','/api/auth/google/callback'],['post','/api/auth/login'],['post','/api/auth/recover']] as const){
+    const response=await q[method](path);expect(response.status).toBe(403);expect(response.headers.location).toBeUndefined();
+  }
+  const anon=await q.get('/api/auth/me').set('Cookie','ck_session=untrusted');expect(anon.body.user).toBeNull();
+  expect((await q.get('/api/kitchens')).status).toBe(200);
+  expect(anon.headers['strict-transport-security']).toBeTruthy();
 });
