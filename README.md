@@ -23,3 +23,6 @@ Double-click Start CloudKitchen.cmd (Docker Desktop must be running). Double-cli
 The Dockerfile runs tracked Prisma migrations and serves the built React app and Express API from one origin. Supply a new, empty managed PostgreSQL DATABASE_URL; never import private local records. PUBLIC_REVIEW defaults to true in production. The server itself rejects all mutations, personal account access and private admin/document endpoints, even if someone sends requests without the UI. This public portfolio preview is intentionally read-only until launch gates are met. Run the complete workflow locally against a separate database. Never configure ENABLE_LIVE without completing the documented security, email, payment, storage and legal checks.
 
 Render Blueprint: render.yaml requests only a Free web service and a new Free PostgreSQL database in Singapore, connected by Render's internal connection string. Free Postgres expires in 30 days. No production account storage, private local data or API credentials are uploaded.
+
+### Google sign-in
+Google OAuth code and synthetic security tests are implemented. See docs/GOOGLE_AUTH.md for exact redirect URIs, minimal scopes, secure environment setup and verification limitations. The credentials must be configured by the owner; the online portfolio continues to reject orders, payments and uploads.

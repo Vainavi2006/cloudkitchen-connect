@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import {googleConfig} from './google';
 import express,{type Request,type Response,type NextFunction} from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
@@ -11,7 +12,7 @@ import {registration,email,password,text,id,money,kitchen,item,event,calculate} 
 export const db=new PrismaClient();
 const prod=process.env.NODE_ENV==='production';
 export const publicReview=process.env.PUBLIC_REVIEW==='true'||(prod&&process.env.ENABLE_LIVE!=='true');
-const origin=process.env.APP_ORIGIN||'http://localhost:5178';
+const origin=process.env.APP_ORIGIN||process.env.RENDER_EXTERNAL_URL||'http://localhost:5178';
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
 const token=()=>randomBytes(32).toString('base64url');
 const cookieName='ck_session';
@@ -39,7 +40,7 @@ async function startSession(res:Response,u:User){const raw=token();await db.sess
 export const app=express();
 app.disable('x-powered-by');
 app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],imgSrc:["'self'","data:"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],connectSrc:["'self'"]}},strictTransportSecurity:prod?undefined:false}));
-app.use('/api',(r,res,next)=>{if(!publicReview)return next();if(r.method==='GET'&&(r.path==='/health'||r.path==='/auth/me'||r.path==='/kitchens'||/^\/kitchens\/[^/]+$/.test(r.path)||/^\/images\/[^/]+$/.test(r.path)))return next();return res.status(403).json({error:'Public portfolio preview: sign-in, personal data, mutations, uploads, orders and payments are disabled.'});});
+app.use('/api',(r,res,next)=>{if(!publicReview)return next();if(r.method==='POST'&&r.path==='/auth/logout')return next();if(r.method==='GET'&&(r.path==='/health'||r.path==='/auth/me'||r.path==='/auth/google/start'||r.path==='/auth/google/callback'||r.path==='/kitchens'||/^\/kitchens\/[^/]+$/.test(r.path)||/^\/images\/[^/]+$/.test(r.path)))return next();return res.status(403).json({error:'Public portfolio preview: business mutations, uploads, orders and payments are disabled.'});});
 app.use('/api',rateLimit({windowMs:60000,limit:180,standardHeaders:'draft-7',legacyHeaders:false}));
 app.use((r,res,next)=>{if(r.path.startsWith('/api')&&!['GET','HEAD','OPTIONS'].includes(r.method)&&r.path!='/api/payments/webhook'&&r.get('origin')!==origin)return res.status(403).json({error:'Untrusted request origin'});next()});
 app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128kb'}),async(r,res)=>{
@@ -52,10 +53,55 @@ app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128
 });
 app.use(express.json({limit:'7mb'}),cookieParser());
 app.use('/api',async(r,res,next)=>{const raw=r.cookies[cookieName];if(typeof raw==='string'&&raw.length<100){const s=await db.session.findUnique({where:{id:sha(raw)},include:{user:{select:safeUser}}});if(s&&s.expiresAt>new Date()&&s.user.active)(r as AuthRequest).user=s.user;}next();});
-app.get('/api/health',async(_r,res)=>{await db.$queryRaw`SELECT 1`;res.json({status:'ready',database:'connected',publicReview,emailConfigured:!!(process.env.RESEND_API_KEY&&process.env.EMAIL_FROM),sandboxPaymentConfigured:!!process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_')});});
+app.get('/api/health',async(_r,res)=>{await db.$queryRaw`SELECT 1`;res.json({status:'ready',database:'connected',publicReview,googleConfigured:!!googleConfig(),emailConfigured:!!(process.env.RESEND_API_KEY&&process.env.EMAIL_FROM),sandboxPaymentConfigured:!!process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_')});});
 const authLimit=rateLimit({windowMs:15*60000,limit:25,standardHeaders:'draft-7',legacyHeaders:false});
 app.post('/api/auth/register',authLimit,async(r,res)=>{const a=registration.parse(r.body);const u=await db.user.create({data:{email:a.email,name:a.name,role:a.role,passwordHash:await argon2.hash(a.password,{type:argon2.argon2id})},select:safeUser});const sent=await issueEmail(u,'verify').catch(()=>false);res.status(201).json({user:await startSession(res,u),verificationEmailSent:sent});});
 app.post('/api/auth/login',authLimit,async(r,res)=>{const a=z.object({email,password:z.string().min(1).max(128)}).strict().parse(r.body);const u=await db.user.findUnique({where:{email:a.email}});if(!u||!u.active||!(await argon2.verify(u.passwordHash,a.password)))fail(401,'Incorrect email or password');const result=await db.user.findUniqueOrThrow({where:{id:u!.id},select:safeUser});res.json({user:await startSession(res,result)});});
+const oauthCookie='ck_google_state';
+const oauthRate=rateLimit({windowMs:10*60000,limit:20,standardHeaders:'draft-7',legacyHeaders:false});
+app.get('/api/auth/google/start',oauthRate,async(r,res)=>{
+  const config=googleConfig();if(!config)return res.status(503).json({error:'Google sign-in has not been configured'});
+  const {newOpaque,hashOpaque,googleAuthorizationURL}=await import('./google');
+  const state=newOpaque(),nonce=newOpaque(),verifier=newOpaque();
+  const u=(r as AuthRequest).user;
+  const sessionHash=typeof r.cookies[cookieName]==='string'?sha(r.cookies[cookieName]):null;
+  await db.googleOAuthAttempt.deleteMany({where:{expiresAt:{lt:new Date()}}});
+  await db.googleOAuthAttempt.create({data:{stateHash:hashOpaque(state),nonceHash:hashOpaque(nonce),verifier,linkUserId:u?.role==='ADMIN'?null:u?.id,linkSessionHash:u?.role==='ADMIN'?null:sessionHash,expiresAt:new Date(Date.now()+10*60000)}});
+  res.cookie(oauthCookie,state,{httpOnly:true,secure:prod,sameSite:'lax',path:'/api/auth/google',maxAge:10*60000});res.set('Cache-Control','no-store');return res.redirect(302,googleAuthorizationURL(config,state,nonce,verifier));
+});
+app.get('/api/auth/google/callback',oauthRate,async(r,res)=>{
+  res.set('Cache-Control','no-store');res.clearCookie(oauthCookie,{httpOnly:true,secure:prod,sameSite:'lax',path:'/api/auth/google'});
+  const bad=(reason='failed')=>res.redirect(303,'/login?google='+reason);
+  const config=googleConfig();if(!config)return bad('unavailable');
+  const {sameOpaque,hashOpaque,exchangeGoogleCode}=await import('./google');
+  const state=typeof r.query.state==='string'?r.query.state:'',cookie=r.cookies[oauthCookie],code=typeof r.query.code==='string'?r.query.code:'';
+  if(state.length!==43||typeof cookie!=='string'||cookie.length!==43||!sameOpaque(state,cookie))return bad();
+  const hash=hashOpaque(state),attempt=await db.googleOAuthAttempt.findUnique({where:{stateHash:hash}});
+  if(!attempt||attempt.expiresAt<=new Date())return bad();
+  const consumed=await db.googleOAuthAttempt.deleteMany({where:{stateHash:hash,expiresAt:{gt:new Date()}}});
+  if(consumed.count!==1||r.query.error||!code||code.length>3000)return bad();
+  try{
+    const identity=await exchangeGoogleCode(config,code,attempt.verifier,attempt.nonceHash);
+    const u=(r as AuthRequest).user;
+    const sessionHash=typeof r.cookies[cookieName]==='string'?sha(r.cookies[cookieName]):null;
+    const result=await serial(async tx=>{
+      const existing=await tx.user.findUnique({where:{googleSub:identity.sub}});
+      if(existing){if(!existing.active||existing.role==='ADMIN'||existing.email!==identity.email)return null;return tx.user.findUnique({where:{id:existing.id},select:safeUser});}
+      const emailUser=await tx.user.findUnique({where:{email:identity.email}});
+      if(emailUser){
+        // No automatic email linking. The same verified local session must explicitly initiate linking.
+        if(!emailUser.active||emailUser.role==='ADMIN'||emailUser.googleSub||!u||u.id!==emailUser.id||attempt.linkUserId!==u.id||!sessionHash||sessionHash!==attempt.linkSessionHash)return null;
+        return tx.user.update({where:{id:emailUser.id},data:{googleSub:identity.sub,verifiedAt:emailUser.verifiedAt||new Date()},select:safeUser});
+      }
+      if(attempt.linkUserId||u)return null;
+      return tx.user.create({data:{email:identity.email,googleSub:identity.sub,name:identity.name,role:'CUSTOMER',verifiedAt:new Date(),passwordHash:await argon2.hash(token()+token(),{type:argon2.argon2id})},select:safeUser});
+    });
+    if(!result)return bad('account_conflict');
+    if(sessionHash)await db.session.deleteMany({where:{id:sessionHash}});
+    await startSession(res,result);
+    return res.redirect(303,publicReview?'/account':result.role==='KITCHEN_OWNER'?'/owner':'/account');
+  }catch(err){console.error('Google authorization failed',err instanceof Error?err.name:'unknown');return bad();}
+});
 app.get('/api/auth/me',(r,res)=>res.json({user:(r as AuthRequest).user||null}));
 app.post('/api/auth/logout',async(r,res)=>{if(r.cookies[cookieName])await db.session.deleteMany({where:{id:sha(r.cookies[cookieName])}});res.clearCookie(cookieName,{path:'/'}).json({ok:true})});
 app.post('/api/auth/resend',authLimit,async(r,res)=>{const u=user(r);res.json({sent:!u.verifiedAt&&await issueEmail(u,'verify')})});

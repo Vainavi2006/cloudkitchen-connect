@@ -35,6 +35,7 @@ model User {
   id String @id @default(cuid())
   email String @unique
   passwordHash String
+  googleSub String? @unique
   name String
   role Role @default(CUSTOMER)
   verifiedAt DateTime?
@@ -292,4 +293,14 @@ model Photo {
   bytes Bytes
   createdAt DateTime @default(now())
   @@index([kitchenId])
+}
+
+model GoogleOAuthAttempt {
+  stateHash String @id
+  nonceHash String
+  verifier String
+  linkUserId String?
+  linkSessionHash String?
+  expiresAt DateTime
+  @@index([expiresAt])
 }

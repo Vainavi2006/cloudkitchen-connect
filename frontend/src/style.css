@@ -6,3 +6,5 @@
 .upload-preview{width:100%;max-height:230px;object-fit:cover;border-radius:8px}
 
 .review-banner{padding:10px 20px;text-align:center;background:#e3eadb;color:#173e2b;font-weight:650;font-size:13px;border-bottom:1px solid #cdd8c5}
+
+.google-option{display:grid;gap:8px;margin:12px 0 20px}.google-button{width:100%;background:#fff!important;border:1px solid #b8c1b5!important;color:#25382c!important}.google-option small{line-height:1.45}
