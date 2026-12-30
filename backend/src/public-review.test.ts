@@ -3,7 +3,7 @@ import request from 'supertest';
 let app:typeof import('./app').app,db:typeof import('./app').db;
 beforeAll(async()=>{
   if(!/^cloudkitchen_test(?:_[a-z0-9]+)?$/.test((process.env.DATABASE_URL||'').split('/').at(-1)||''))throw Error('Use isolated test database');
-  process.env.NODE_ENV='production';process.env.PUBLIC_REVIEW='false';process.env.ENABLE_LIVE='true';
+  process.env.PUBLIC_PREVIEW_PASSWORD_AUTH='false';process.env.NODE_ENV='production';process.env.PUBLIC_REVIEW='false';process.env.ENABLE_LIVE='true';
   process.env.GOOGLE_CLIENT_ID='synthetic.apps.googleusercontent.com';process.env.GOOGLE_CLIENT_SECRET='synthetic-not-secret';process.env.GOOGLE_REDIRECT_URI='https://review.example.test/api/auth/google/callback';
   ({app,db}=await import('./app'));await db.$connect();
 });
