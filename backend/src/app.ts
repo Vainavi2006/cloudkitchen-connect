@@ -11,12 +11,15 @@ import {z,ZodError} from 'zod';
 import {registration,email,password,text,id,money,kitchen,item,event,calculate} from '../../shared/validation';
 export const db=new PrismaClient();
 const prod=process.env.NODE_ENV==='production';
-export const publicReview=process.env.PUBLIC_REVIEW==='true'||(prod&&process.env.ENABLE_LIVE!=='true');
+// Commercial production is deliberately closed pending launch review.
+export const publicReview=prod||process.env.PUBLIC_REVIEW==='true';
 const origin=process.env.APP_ORIGIN||process.env.RENDER_EXTERNAL_URL||'http://localhost:5178';
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
 const token=()=>randomBytes(32).toString('base64url');
 const cookieName='ck_session';
-const fail=(status:number,message:string):never=>{throw Object.assign(new Error(message),{status})};
+class SafeHttpError extends Error{constructor(public status:number,message:string){super(message)}}
+const fail=(status:number,message:string):never=>{throw new SafeHttpError(status,message)};
+const opaque=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9_-]{43}$/.test(v);
 const safeUser={id:true,email:true,name:true,role:true,verifiedAt:true,active:true} as const;
 type User=Prisma.UserGetPayload<{select:typeof safeUser}>;
 type AuthRequest=Request&{user?:User};
@@ -33,40 +36,54 @@ const serial=async<T>(fn:(tx:Prisma.TransactionClient)=>Promise<T>)=>db.$transac
 async function issueEmail(u:{id:string;email:string},purpose:'verify'|'reset'){
   if(!process.env.RESEND_API_KEY||!process.env.EMAIL_FROM)return false;
   const raw=token();await db.authToken.create({data:{id:sha(raw),userId:u.id,purpose,expiresAt:new Date(Date.now()+(purpose==='verify'?24*60:30)*60000)}});
-  const res=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.EMAIL_FROM,to:[u.email],subject:purpose==='verify'?'Verify your CloudKitchen account':'Reset your CloudKitchen password',text:`Open ${origin}/${purpose}?token=${encodeURIComponent(raw)}. This link expires; ignore it if you did not request it.`})});
+  const res=await fetch('https://api.resend.com/emails',{signal:AbortSignal.timeout(10000),redirect:'error',method:'POST',headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.EMAIL_FROM,to:[u.email],subject:purpose==='verify'?'Verify your CloudKitchen account':'Reset your CloudKitchen password',text:`Open ${origin}/${purpose}?token=${encodeURIComponent(raw)}. This link expires; ignore it if you did not request it.`})});
   return res.ok;
 }
-async function startSession(res:Response,u:User){const raw=token();await db.session.create({data:{id:sha(raw),userId:u.id,expiresAt:new Date(Date.now()+86400000*7)}});res.cookie(cookieName,raw,{httpOnly:true,sameSite:'lax',secure:prod,path:'/',maxAge:86400000*7});return u}
+async function startSession(r:Request,res:Response,u:User){const raw=token(),old=r.cookies?.[cookieName];await db.$transaction(async tx=>{if(opaque(old))await tx.session.deleteMany({where:{id:sha(old)}});await tx.session.create({data:{id:sha(raw),userId:u.id,expiresAt:new Date(Date.now()+86400000*7)}})});res.cookie(cookieName,raw,{httpOnly:true,sameSite:'lax',secure:prod,path:'/',maxAge:86400000*7});return u}
 export const app=express();
 app.disable('x-powered-by');
+// Never trust arbitrary forwarded IPs. Configure a verified reverse-proxy topology before commercial deployment.
+app.set('trust proxy',false);
+app.use('/api',(_r,res,next)=>{res.set('Cache-Control','no-store');next()});
 app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],imgSrc:["'self'","data:"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],connectSrc:["'self'"]}},strictTransportSecurity:prod?undefined:false}));
 app.use('/api',(r,res,next)=>{if(!publicReview)return next();if(r.method==='POST'&&r.path==='/auth/logout')return next();if(r.method==='GET'&&(r.path==='/health'||r.path==='/auth/me'||r.path==='/auth/google/start'||r.path==='/auth/google/callback'||r.path==='/kitchens'||/^\/kitchens\/[^/]+$/.test(r.path)||/^\/images\/[^/]+$/.test(r.path)))return next();return res.status(403).json({error:'Public portfolio preview: business mutations, uploads, orders and payments are disabled.'});});
-app.use('/api',rateLimit({windowMs:60000,limit:180,standardHeaders:'draft-7',legacyHeaders:false}));
+app.use('/api',rateLimit({windowMs:60000,limit:180,standardHeaders:'draft-7',legacyHeaders:false,message:{error:'Too many requests; try again later.'}}));
 app.use((r,res,next)=>{if(r.path.startsWith('/api')&&!['GET','HEAD','OPTIONS'].includes(r.method)&&r.path!='/api/payments/webhook'&&r.get('origin')!==origin)return res.status(403).json({error:'Untrusted request origin'});next()});
 app.post('/api/payments/webhook',express.raw({type:'application/json',limit:'128kb'}),async(r,res)=>{
-  const secret=process.env.RAZORPAY_WEBHOOK_SECRET;if(!secret)return res.status(503).json({error:'Payment provider not configured'});
+  const secret=process.env.RAZORPAY_WEBHOOK_SECRET;if(prod||process.env.ENABLE_SANDBOX_PAYMENT!=='true'||!secret)return res.status(503).json({error:'Payment provider not configured'});
+  if(!Buffer.isBuffer(r.body))return res.status(400).json({error:'Invalid webhook body'});
   const sig=r.get('x-razorpay-signature')||'',expected=createHmac('sha256',secret).update(r.body).digest('hex');
   if(!/^[a-f0-9]{64}$/i.test(sig)||!timingSafeEqual(Buffer.from(sig.toLowerCase()),Buffer.from(expected)))return res.status(401).json({error:'Invalid signature'});
-  const payload=JSON.parse(r.body.toString()),eventId=text(1,200).parse(r.get('x-razorpay-event-id')),p=payload.payload?.payment?.entity;
-  if(payload.event!=='payment.captured')return res.json({ignored:true});
-  await serial(async tx=>{if(await tx.paymentEvent.findUnique({where:{id:eventId}}))return;const payment=await tx.payment.findUnique({where:{providerOrderId:p?.order_id}});if(!payment||p.amount!==payment.amount||p.currency!=='INR'||p.status!=='captured')fail(400,'Payment amount or order mismatch');await tx.paymentEvent.create({data:{id:eventId,type:payload.event}});await tx.payment.update({where:{id:payment!.id},data:{providerPaymentId:p.id,status:'CAPTURED'}});await tx.order.update({where:{id:payment!.orderId},data:{paymentStatus:'PAID'}})});res.json({received:true});
+  let payload:unknown;try{payload=JSON.parse(r.body.toString())}catch{return res.status(400).json({error:'Invalid webhook body'})}
+  const envelope=z.object({event:z.string().max(100),payload:z.unknown()}).parse(payload),eventId=text(1,200).parse(r.get('x-razorpay-event-id'));if(eventId.startsWith('sandbox-create:'))return res.status(400).json({error:'Invalid webhook event identifier'});
+  if(envelope.event!=='payment.captured')return res.json({ignored:true});
+  const p=z.object({payment:z.object({entity:z.object({id:text(1,100),order_id:text(1,100),amount:z.number().int().positive(),currency:z.literal('INR'),status:z.literal('captured')})})}).parse(envelope.payload).payment.entity;
+  await serial(async tx=>{if(await tx.paymentEvent.findUnique({where:{id:eventId}}))return;const payment=await tx.payment.findUnique({where:{providerOrderId:p.order_id},include:{order:true}})||fail(400,'Payment amount or order mismatch');if(p.amount!==payment.amount||p.amount!==payment.order.total||payment.order.paymentMethod!=='ONLINE'||payment.order.status==='CANCELLED')fail(400,'Payment amount or order mismatch');if(payment.status==='CAPTURED'){if(payment.providerPaymentId!==p.id)fail(409,'Conflicting captured payment');return}if(payment.order.paymentStatus!=='UNPAID')fail(409,'Payment already recorded');await tx.paymentEvent.create({data:{id:eventId,type:envelope.event}});await tx.payment.update({where:{id:payment!.id},data:{providerPaymentId:p.id,status:'CAPTURED'}});await tx.order.update({where:{id:payment!.orderId},data:{paymentStatus:'PAID'}})});res.json({received:true});
 });
-app.use(express.json({limit:'7mb'}),cookieParser());
-app.use('/api',async(r,res,next)=>{const raw=r.cookies[cookieName];if(typeof raw==='string'&&raw.length<100){const s=await db.session.findUnique({where:{id:sha(raw)},include:{user:{select:safeUser}}});if(s&&s.expiresAt>new Date()&&s.user.active)(r as AuthRequest).user=s.user;}next();});
+const smallJson=express.json({limit:'64kb',strict:true}),uploadJson=express.json({limit:'7mb',strict:true});
+app.use('/api',(r,res,next)=>{const upload=!prod&&r.method==='POST'&&/^\/owner\/kitchens\/[^/]+\/(verification|photo)$/.test(r.path);return (upload?uploadJson:smallJson)(r,res,next)});
+app.use(cookieParser());
+app.use('/api',async(r,res,next)=>{const raw=r.cookies[cookieName];if(opaque(raw)){const s=await db.session.findUnique({where:{id:sha(raw)},include:{user:{select:safeUser}}});if(s&&s.expiresAt>new Date()&&s.user.active)(r as AuthRequest).user=s.user;}next();});
 app.get('/api/health',async(_r,res)=>{await db.$queryRaw`SELECT 1`;res.json({status:'ready',database:'connected',publicReview,googleConfigured:!!googleConfig(),emailConfigured:!!(process.env.RESEND_API_KEY&&process.env.EMAIL_FROM),sandboxPaymentConfigured:!!process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_')});});
-const authLimit=rateLimit({windowMs:15*60000,limit:25,standardHeaders:'draft-7',legacyHeaders:false});
-app.post('/api/auth/register',authLimit,async(r,res)=>{const a=registration.parse(r.body);const u=await db.user.create({data:{email:a.email,name:a.name,role:a.role,passwordHash:await argon2.hash(a.password,{type:argon2.argon2id})},select:safeUser});const sent=await issueEmail(u,'verify').catch(()=>false);res.status(201).json({user:await startSession(res,u),verificationEmailSent:sent});});
-app.post('/api/auth/login',authLimit,async(r,res)=>{const a=z.object({email,password:z.string().min(1).max(128)}).strict().parse(r.body);const u=await db.user.findUnique({where:{email:a.email}});if(!u||!u.active||!(await argon2.verify(u.passwordHash,a.password)))fail(401,'Incorrect email or password');const result=await db.user.findUniqueOrThrow({where:{id:u!.id},select:safeUser});res.json({user:await startSession(res,result)});});
+const authLimit=rateLimit({windowMs:15*60000,limit:25,standardHeaders:'draft-7',legacyHeaders:false,message:{error:'Too many sign-in or recovery attempts.'}});
+const accountLimit=rateLimit({windowMs:15*60000,limit:8,standardHeaders:'draft-7',legacyHeaders:false,keyGenerator:r=>{const parsed=email.safeParse(r.body?.email);return parsed.success?'account:'+sha(parsed.data):'invalid-account-input'},message:{error:'Too many sign-in or recovery attempts.'}});
+// The dummy hash ensures unknown/inactive accounts also execute password verification.
+let dummyHash:Promise<string>|undefined;
+const dummy=()=>dummyHash??=argon2.hash(token(),{type:argon2.argon2id});
+app.post('/api/auth/register',authLimit,async(r,res)=>{const a=registration.parse(r.body);const u=await db.user.create({data:{email:a.email,name:a.name,role:a.role,passwordHash:await argon2.hash(a.password,{type:argon2.argon2id})},select:safeUser});const sent=await issueEmail(u,'verify').catch(()=>false);res.status(201).json({user:await startSession(r,res,u),verificationEmailSent:sent});});
+app.post('/api/auth/login',authLimit,accountLimit,async(r,res)=>{const a=z.object({email,password:z.string().min(1).max(128)}).strict().parse(r.body);const u=await db.user.findUnique({where:{email:a.email}});const hash=u?.active?u.passwordHash:await dummy();const valid=await argon2.verify(hash,a.password).catch(()=>false);if(!u||!u.active||!valid)fail(401,'Incorrect email or password');const result=await db.user.findUniqueOrThrow({where:{id:u!.id},select:safeUser});res.json({user:await startSession(r,res,result)});});
 const oauthCookie='ck_google_state';
 const oauthRate=rateLimit({windowMs:10*60000,limit:20,standardHeaders:'draft-7',legacyHeaders:false});
 app.get('/api/auth/google/start',oauthRate,async(r,res)=>{
   const config=googleConfig();if(!config)return res.status(503).json({error:'Google sign-in has not been configured'});
   const {newOpaque,hashOpaque,googleAuthorizationURL}=await import('./google');
   const state=newOpaque(),nonce=newOpaque(),verifier=newOpaque();
-  const u=(r as AuthRequest).user;
-  const sessionHash=typeof r.cookies[cookieName]==='string'?sha(r.cookies[cookieName]):null;
+  const u=(r as AuthRequest).user,link=r.query.link==='1';
+  if(link&&(!u||u.role==='ADMIN'||(prod&&!u.verifiedAt)))return res.status(403).json({error:'Sign in and verify your account before linking Google'});
+  if(u&&!link)return res.status(409).json({error:'Sign out before switching accounts'});
+  const sessionHash=opaque(r.cookies[cookieName])?sha(r.cookies[cookieName]):null;
   await db.googleOAuthAttempt.deleteMany({where:{expiresAt:{lt:new Date()}}});
-  await db.googleOAuthAttempt.create({data:{stateHash:hashOpaque(state),nonceHash:hashOpaque(nonce),verifier,linkUserId:u?.role==='ADMIN'?null:u?.id,linkSessionHash:u?.role==='ADMIN'?null:sessionHash,expiresAt:new Date(Date.now()+10*60000)}});
+  await db.googleOAuthAttempt.create({data:{stateHash:hashOpaque(state),nonceHash:hashOpaque(nonce),verifier,linkUserId:link?u?.id:null,linkSessionHash:link?sessionHash:null,expiresAt:new Date(Date.now()+10*60000)}});
   res.cookie(oauthCookie,state,{httpOnly:true,secure:prod,sameSite:'lax',path:'/api/auth/google',maxAge:10*60000});res.set('Cache-Control','no-store');return res.redirect(302,googleAuthorizationURL(config,state,nonce,verifier));
 });
 app.get('/api/auth/google/callback',oauthRate,async(r,res)=>{
@@ -86,7 +103,7 @@ app.get('/api/auth/google/callback',oauthRate,async(r,res)=>{
     const sessionHash=typeof r.cookies[cookieName]==='string'?sha(r.cookies[cookieName]):null;
     const result=await serial(async tx=>{
       const existing=await tx.user.findUnique({where:{googleSub:identity.sub}});
-      if(existing){if(!existing.active||existing.role==='ADMIN'||existing.email!==identity.email)return null;return tx.user.findUnique({where:{id:existing.id},select:safeUser});}
+      if(existing){if(!existing.active||existing.role==='ADMIN'||existing.email!==identity.email||((attempt.linkUserId||u)&&(!(u&&attempt.linkUserId===u.id&&sessionHash===attempt.linkSessionHash&&existing.id===u.id))))return null;return tx.user.findUnique({where:{id:existing.id},select:safeUser});}
       const emailUser=await tx.user.findUnique({where:{email:identity.email}});
       if(emailUser){
         // No automatic email linking. The same verified local session must explicitly initiate linking.
@@ -97,15 +114,14 @@ app.get('/api/auth/google/callback',oauthRate,async(r,res)=>{
       return tx.user.create({data:{email:identity.email,googleSub:identity.sub,name:identity.name,role:'CUSTOMER',verifiedAt:new Date(),passwordHash:await argon2.hash(token()+token(),{type:argon2.argon2id})},select:safeUser});
     });
     if(!result)return bad('account_conflict');
-    if(sessionHash)await db.session.deleteMany({where:{id:sessionHash}});
-    await startSession(res,result);
+    await startSession(r,res,result);
     return res.redirect(303,publicReview?'/account':result.role==='KITCHEN_OWNER'?'/owner':'/account');
   }catch(err){console.error('Google authorization failed',err instanceof Error?err.name:'unknown');return bad();}
 });
 app.get('/api/auth/me',(r,res)=>res.json({user:(r as AuthRequest).user||null}));
-app.post('/api/auth/logout',async(r,res)=>{if(r.cookies[cookieName])await db.session.deleteMany({where:{id:sha(r.cookies[cookieName])}});res.clearCookie(cookieName,{path:'/'}).json({ok:true})});
+app.post('/api/auth/logout',async(r,res)=>{if(opaque(r.cookies[cookieName]))await db.session.deleteMany({where:{id:sha(r.cookies[cookieName])}});res.clearCookie(cookieName,{path:'/'}).json({ok:true})});
 app.post('/api/auth/resend',authLimit,async(r,res)=>{const u=user(r);res.json({sent:!u.verifiedAt&&await issueEmail(u,'verify')})});
-app.post('/api/auth/recover',authLimit,async(r,res)=>{const e=email.parse(r.body.email);const u=await db.user.findUnique({where:{email:e}});if(u?.active)await issueEmail(u,'reset').catch(()=>false);res.json({message:'If configured and the account exists, a recovery email will be sent.'})});
+app.post('/api/auth/recover',authLimit,accountLimit,async(r,res)=>{const e=z.object({email}).strict().parse(r.body).email;const u=await db.user.findUnique({where:{email:e}});if(u?.active)await issueEmail(u,'reset').catch(()=>false);res.json({message:'If configured and the account exists, a recovery email will be sent.'})});
 app.post('/api/auth/verify',authLimit,async(r,res)=>{const raw=text(20,100).parse(r.body.token);await serial(async tx=>{const t=await tx.authToken.findUnique({where:{id:sha(raw)}});if(!t||t.purpose!=='verify'||t.expiresAt<new Date())fail(400,'Invalid or expired link');await tx.authToken.delete({where:{id:t!.id}});await tx.user.update({where:{id:t!.userId},data:{verifiedAt:new Date()}})});res.json({ok:true})});
 app.post('/api/auth/reset',authLimit,async(r,res)=>{const a=z.object({token:text(20,100),password}).strict().parse(r.body);const hash=await argon2.hash(a.password,{type:argon2.argon2id});await serial(async tx=>{const t=await tx.authToken.findUnique({where:{id:sha(a.token)}});if(!t||t.purpose!=='reset'||t.expiresAt<new Date())fail(400,'Invalid or expired link');await tx.user.update({where:{id:t!.userId},data:{passwordHash:hash}});await tx.session.deleteMany({where:{userId:t!.userId}});await tx.authToken.deleteMany({where:{userId:t!.userId,purpose:'reset'}})});res.json({ok:true})});
 app.patch('/api/profile',async(r,res)=>{const u=user(r);const a=z.object({name:text(2,100)}).strict().parse(r.body);res.json(await db.user.update({where:{id:u.id},data:a,select:safeUser}))});
@@ -119,7 +135,7 @@ app.patch('/api/owner/kitchens/:id',async(r,res)=>{const k=await ownKitchen(r,pa
 app.post('/api/owner/kitchens/:id/menu',async(r,res)=>{const k=await ownKitchen(r,param(r,'id'));res.status(201).json(await db.menuItem.create({data:{...item.parse(r.body),kitchenId:k.id}}))});
 app.patch('/api/owner/menu/:id',async(r,res)=>{const m=await db.menuItem.findFirst({where:{id:param(r,'id'),kitchen:{ownerId:approved(r,'KITCHEN_OWNER').id}}})||fail(404,'Menu item not found');res.json(await db.menuItem.update({where:{id:m.id},data:item.partial().parse(r.body)}))});
 app.put('/api/owner/kitchens/:id/availability',async(r,res)=>{const k=await ownKitchen(r,param(r,'id'));const a=z.object({date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),capacity:z.number().int().min(0).max(k.capacity),confirmed:z.boolean()}).strict().parse(r.body);res.json(await db.availability.upsert({where:{kitchenId_date:{kitchenId:k.id,date:a.date}},create:{...a,kitchenId:k.id},update:a}))});
-app.post('/api/owner/kitchens/:id/verification',async(r,res)=>{const k=await ownKitchen(r,param(r,'id'));const a=z.object({registrationNumber:z.string().regex(/^\d{14}$/),name:text(1,150),base64:z.string().max(7_000_000).regex(/^[A-Za-z0-9+/=]+$/)}).strict().parse(r.body);const bytes=Buffer.from(a.base64,'base64');if(bytes.length>5*1024*1024||bytes.length<10||bytes.subarray(0,5).toString()!=='%PDF-')fail(400,'Upload a PDF no larger than 5 MB');await serial(async tx=>{await tx.verificationDocument.create({data:{kitchenId:k.id,registrationNumber:a.registrationNumber,originalName:a.name.replace(/[^\w. -]/g,'_'),mime:'application/pdf',bytes}});await tx.kitchen.update({where:{id:k.id},data:{verification:'UNDER_REVIEW',active:false,womenVerified:false}})});res.status(201).json({status:'UNDER_REVIEW'})});
+app.post('/api/owner/kitchens/:id/verification',async(r,res)=>{if(prod)fail(503,'Private production document scanning/storage not configured');const k=await ownKitchen(r,param(r,'id'));const a=z.object({registrationNumber:z.string().regex(/^\d{14}$/),name:text(1,150),base64:z.string().max(7_000_000).regex(/^[A-Za-z0-9+/=]+$/)}).strict().parse(r.body);const bytes=Buffer.from(a.base64,'base64');if(bytes.length>5*1024*1024||bytes.length<10||bytes.subarray(0,5).toString()!=='%PDF-')fail(400,'Upload a PDF no larger than 5 MB');await serial(async tx=>{await tx.verificationDocument.create({data:{kitchenId:k.id,registrationNumber:a.registrationNumber,originalName:a.name.replace(/[^\w. -]/g,'_'),mime:'application/pdf',bytes}});await tx.kitchen.update({where:{id:k.id},data:{verification:'UNDER_REVIEW',active:false,womenVerified:false}})});res.status(201).json({status:'UNDER_REVIEW'})});
 app.post('/api/owner/kitchens/:id/photo',async(r,res)=>{const k=await ownKitchen(r,param(r,'id'));const a=z.object({menuId:id.optional(),mime:z.enum(['image/jpeg','image/png','image/webp']),base64:z.string().max(4_300_000).regex(/^[A-Za-z0-9+/=]+$/)}).strict().parse(r.body);const b=Buffer.from(a.base64,'base64');const jpeg=b.length>4&&b[0]===255&&b[1]===216&&b[b.length-2]===255&&b[b.length-1]===217;const png=b.length>12&&b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));const webp=b.length>12&&b.subarray(0,4).toString()==='RIFF'&&b.subarray(8,12).toString()==='WEBP';if(b.length>3*1024*1024||!(a.mime==='image/jpeg'?jpeg:a.mime==='image/png'?png:webp))fail(400,'Choose a supported image up to 3 MB');if(prod)fail(503,'Private production image scanning/storage not configured');if(a.menuId&&!await db.menuItem.findFirst({where:{id:a.menuId,kitchenId:k.id}}))fail(404,'Menu item not found');const result=await serial(async tx=>{const p=await tx.photo.create({data:{kitchenId:k.id,menuId:a.menuId,mime:a.mime,bytes:b},select:{id:true}});const url='/api/images/'+p.id;if(a.menuId)await tx.menuItem.update({where:{id:a.menuId},data:{imageUrl:url}});else await tx.kitchen.update({where:{id:k.id},data:{imageUrl:url}});return {url}});res.status(201).json(result)});
 app.get('/api/images/:id',async(r,res)=>{const p=await db.photo.findUnique({where:{id:param(r,'id')},include:{kitchen:{select:{ownerId:true,active:true,verification:true,imageUrl:true}},menu:{select:{available:true,imageUrl:true}}}})||fail(404,'Photo not found');const current='/api/images/'+p.id;const viewer=(r as AuthRequest).user;const own=viewer?.role==='ADMIN'||viewer?.id===p.kitchen.ownerId;const visible=p.kitchen.active&&p.kitchen.verification==='VERIFIED'&&(p.menu?p.menu.available&&p.menu.imageUrl===current:p.kitchen.imageUrl===current);if(!own&&!visible)fail(404,'Photo not found');res.set({'Content-Type':p.mime,'Content-Disposition':'inline','Cache-Control':'private, max-age=60','X-Content-Type-Options':'nosniff'}).send(Buffer.from(p.bytes))});
 app.get('/api/cart',async(r,res)=>res.json(await db.cartItem.findMany({where:{userId:role(r,'CUSTOMER').id},include:{menu:{include:{kitchen:{select:{id:true,name:true}}}}}})));
@@ -148,8 +164,28 @@ app.patch('/api/admin/kitchens/:id',async(r,res)=>{const u=approved(r,'ADMIN'),a
 app.patch('/api/admin/users/:id',async(r,res)=>{const u=approved(r,'ADMIN'),a=z.object({active:z.boolean()}).strict().parse(r.body),target=param(r,'id');if(target===u.id)fail(400,'Cannot modify own admin');await serial(async tx=>{const targetUser=await tx.user.findUnique({where:{id:target}})||fail(404,'User not found');if(targetUser.role==='ADMIN')fail(403,'Admin account management is offline');await tx.user.update({where:{id:target},data:a});if(!a.active)await tx.session.deleteMany({where:{userId:target}});await audit(tx,u.id,'USER_STATUS',target)});res.json({ok:true})});
 app.patch('/api/admin/reviews/:id',async(r,res)=>{const u=approved(r,'ADMIN'),a=z.object({visible:z.boolean()}).strict().parse(r.body);await serial(async tx=>{await tx.review.update({where:{id:param(r,'id')},data:a});await audit(tx,u.id,'REVIEW_MODERATION',param(r,'id'))});res.json({ok:true})});
 app.patch('/api/admin/complaints/:id',async(r,res)=>{const u=approved(r,'ADMIN'),a=z.object({status:z.enum(['OPEN','RESOLVED']),reply:text(2,1000)}).strict().parse(r.body);await serial(async tx=>{await tx.complaint.update({where:{id:param(r,'id')},data:a});await audit(tx,u.id,'COMPLAINT_REVIEW',param(r,'id'))});res.json({ok:true})});
-app.post('/api/payments/:orderId/create',async(r,res)=>{const u=approved(r,'CUSTOMER'),key=process.env.RAZORPAY_KEY_ID,secret=process.env.RAZORPAY_KEY_SECRET;if(!key?.startsWith('rzp_test_')||!secret)fail(503,'Sandbox payment provider not configured');const o=await db.order.findFirst({where:{id:param(r,'orderId'),userId:u.id,paymentMethod:'ONLINE',status:'PLACED',paymentStatus:'UNPAID'}})||fail(404,'Payable order not found');const previous=await db.payment.findFirst({where:{orderId:o.id,status:'CREATED'}});if(previous)return res.json({providerOrderId:previous.providerOrderId,amount:previous.amount,key});const response=await fetch('https://api.razorpay.com/v1/orders',{method:'POST',headers:{Authorization:'Basic '+Buffer.from(key+':'+secret).toString('base64'),'Content-Type':'application/json'},body:JSON.stringify({amount:o.total,currency:'INR',receipt:o.id})});if(!response.ok)fail(502,'Payment provider unavailable');const p=await response.json() as {id:string;amount:number;currency:string};if(p.amount!==o.total||p.currency!=='INR')fail(502,'Provider amount mismatch');await db.payment.create({data:{orderId:o.id,providerOrderId:p.id,amount:o.total}});res.json({providerOrderId:p.id,amount:o.total,key})});
+app.post('/api/payments/:orderId/create',async(r,res)=>{
+  const u=approved(r,'CUSTOMER'),key=process.env.RAZORPAY_KEY_ID,secret=process.env.RAZORPAY_KEY_SECRET;
+  if(prod||process.env.ENABLE_SANDBOX_PAYMENT!=='true'||!key?.startsWith('rzp_test_')||!secret)fail(503,'Sandbox payment provider not configured');
+  const o=await db.order.findFirst({where:{id:param(r,'orderId'),userId:u.id,paymentMethod:'ONLINE',status:'PLACED',paymentStatus:'UNPAID'}})||fail(404,'Payable order not found');
+  const previous=await db.payment.findFirst({where:{orderId:o.id,status:'CREATED'}});
+  if(previous)return res.json({providerOrderId:previous.providerOrderId,amount:previous.amount,key});
+  // A deterministic unique reservation prevents concurrent provider order creation.
+  // Ambiguous errors deliberately keep the reservation; the operator must reconcile before retrying.
+  const reservation=await db.$transaction(async tx=>{await tx.paymentEvent.create({data:{id:'sandbox-create:'+o.id,type:'SANDBOX_CREATION_RESERVED'}});return tx.payment.create({data:{orderId:o.id,providerOrderId:'pending:'+o.id,amount:o.total,status:'PENDING_CREATE'}})}).catch(err=>{
+    if(err instanceof Prisma.PrismaClientKnownRequestError&&err.code==='P2002')fail(409,'Payment creation pending reconciliation');
+    throw err;
+  });
+  try{
+    const response=await fetch('https://api.razorpay.com/v1/orders',{signal:AbortSignal.timeout(10000),redirect:'error',method:'POST',headers:{Authorization:'Basic '+Buffer.from(key+':'+secret).toString('base64'),'Content-Type':'application/json'},body:JSON.stringify({amount:o.total,currency:'INR',receipt:o.id})});
+    if(!response.ok)fail(502,'Payment provider unavailable; reconciliation required');
+    const p=z.object({id:z.string().regex(/^order_[A-Za-z0-9]+$/).max(100),amount:z.number().int(),currency:z.literal('INR')}).parse(await response.json());
+    if(p.amount!==o.total)fail(502,'Provider amount mismatch; reconciliation required');
+    await db.payment.update({where:{id:reservation.id},data:{providerOrderId:p.id,status:'CREATED'}});
+    return res.json({providerOrderId:p.id,amount:o.total,key});
+  }catch{return res.status(502).json({error:'Sandbox payment creation could not be verified. Reconciliation required before retrying.'})}
+});
 app.use('/api',(_r,res)=>res.status(404).json({error:'Endpoint not found'}));
-export function errors(err:unknown,_r:Request,res:Response,_next:NextFunction){if(err instanceof ZodError)return res.status(400).json({error:err.issues.map(x=>x.path.join('.')+': '+x.message).join('; ')});if(err instanceof Prisma.PrismaClientKnownRequestError){if(err.code==='P2002')return res.status(409).json({error:'Record already exists'});if(err.code==='P2025')return res.status(404).json({error:'Record not found'});if(err.code==='P2034')return res.status(409).json({error:'Concurrent change. Retry after refreshing.'})}let e=err as {status?:number;message?:string};if(e.status&&((e.status>=400&&e.status<500)||e.status===503||e.status===502))return res.status(e.status).json({error:e.message});console.error('Request failed',err instanceof Error?err.name:'unknown');return res.status(500).json({error:'Server operation failed'});}
+export function errors(err:unknown,_r:Request,res:Response,_next:NextFunction){if(err instanceof ZodError)return res.status(400).json({error:err.issues.map(x=>x.path.join('.')+': '+x.message).join('; ')});if(err instanceof Prisma.PrismaClientKnownRequestError){if(err.code==='P2002')return res.status(409).json({error:'Record already exists'});if(err.code==='P2025')return res.status(404).json({error:'Record not found'});if(err.code==='P2034')return res.status(409).json({error:'Concurrent change. Retry after refreshing.'})}if(err instanceof SafeHttpError)return res.status(err.status).json({error:err.message});const status=(err as {status?:number})?.status;if(status===413)return res.status(413).json({error:'Request exceeds size limit'});if(status===400||status===415)return res.status(status).json({error:'Invalid request body'});console.error('Request failed',err instanceof Error?err.name:'unknown');return res.status(500).json({error:'Server operation failed'});}
 app.use(errors);
 

@@ -15,3 +15,7 @@ At online review, Google authentication is the only permitted account creation/s
 
 ## Verification
 13/13 synthetic integration tests pass, including five Google tests using mocked provider exchange (not live Google token issuance). TypeScript and production build pass. Provider credentials and external consent are pending until configured in owner's account; do not claim live sign-in before successful end-to-end test.
+
+
+## Hosted preview verification (December 30)
+Dedicated Google project and web OAuth client configured without billing, allowed owner tester, credentials stored in Render environment variables only. Hosted health and minimal-scope PKCE authorization redirect verified. Owner must complete Google sign-in/logout; broader public Google audience remains disabled pending branding. The local security revision adds an explicit link=1 intent for account linking; no change has been deployed.
