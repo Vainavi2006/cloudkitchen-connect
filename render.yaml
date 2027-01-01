@@ -17,6 +17,8 @@ services:
         value: 0.0.0.0
       - key: PUBLIC_REVIEW
         value: "true"
+      - key: PUBLIC_PREVIEW_PASSWORD_AUTH
+        value: "true"
       - key: GOOGLE_REDIRECT_URI
         value: https://cloudkitchen-connect-review.onrender.com/api/auth/google/callback
       - key: DATABASE_URL
